@@ -44,6 +44,18 @@ function R = groupActivity(videos, varargin)
 %     'OutFolder'    results folder (default 'groupActivity_results')
 %     'StartTime'    clock time of the first frame, e.g.
 %                    datenum(2019,7,5,12,22,23) -> clock time in outputs
+%     'MaxFalse'     how the seed calibration picks the detection threshold:
+%                    the most sensitive one with at most this many false
+%                    detections per frame (default 1). False detections are
+%                    classed "still", so the same false rate in every session
+%                    keeps sessions and days comparable. [] = best overall
+%                    match instead (the earlier behaviour).
+%     'LocalNoise'   true (default): the darkness of a spot is divided by how
+%                    much the image varies at that place over the recording
+%                    (per phase), so dim, noisy parts of the dish need a
+%                    clearer animal and quiet parts keep their sensitivity.
+%                    Fewer false detections where illumination is poor.
+%     'NoiseClip'    limits of that local factor (default [0.5 4])
 %     'LocalContrast'  measure darkness relative to the LOCAL brightness
 %                    around each spot instead of the whole dish (default
 %                    true). An animal in a shadowy part of the dark IR image
@@ -79,10 +91,18 @@ function R = groupActivity(videos, varargin)
 %     'DupTol'       max. pixel difference for a duplicate frame (default 0)
 %     'BinSec'       bin size of the summary time series, s (default 60)
 %     'PhaseThreshold'  ROI brightness separating light/dark (default: auto)
+%     'SinglePhaseLevel'  if a session has no light/dark change, it counts as
+%                    light when its brightness is above this (default 95)
+%     'FrameRate'    the real frames per second of the videos, if the file
+%                    header is wrong (e.g. converted files that say 25 fps
+%                    but hold 2 frames per second of recording). Check: the
+%                    printed video hours must match the real recording time.
 %     'MaxFrames'    stop each video after this many frames (for tests)
 %     'ExcludeDark'  large fixed objects darker than this fraction of the
 %                    median brightness (e.g. speaker, cable) are masked out
 %                    (default 0.45; set 0 to switch off)
+%     'ExcludeMaxFrac'  if that would remove more than this fraction of the
+%                    dish (default 0.15), it is not used: uneven lighting
 %     'ExcludeMinArea'  min. size of such objects, px (default 800)
 %     'ExcludeGrow'  the masked object is grown by this many px (default 12);
 %                    increase if detections line up along its edge
@@ -179,6 +199,42 @@ function R = groupActivity(videos, varargin)
 %                    patch size for following, calibration grids). Use it
 %                    when larger animals are split into several detections
 %                    (e.g. the eyes found as separate animals).
+%     'VideoStartTimes'  recorded start time of every video, so gaps
+%                    (camera off) are placed correctly: {names, datenums}
+%                    (file names, folder/extension optional) or a datenum
+%                    vector in video order. Without it, videos are assumed to
+%                    follow each other without gaps. StartTime defaults to
+%                    the first video's start.
+%     'Prep'         used by prepSessions: 'dots' (detections in the sampled
+%                    frames, then stop) or 'calibrate' (seed calibration,
+%                    then stop)
+%     'Sleap'        SLEAP positions to check the analysis against: the
+%                    output of sleapPositions(h5Folder, keptFolder, videos),
+%                    or {h5Folder, keptFolder} (keptFolder '' if SLEAP ran on
+%                    the original videos). Identities are not needed. In
+%                    drift mode, every sample whose 3 s are covered by SLEAP
+%                    also gets:
+%                      - detection check: which SLEAP animals (inside the
+%                        analysis area) were detected (within MatchRadius),
+%                        false detections, position error
+%                      - SLEAP movement: SLEAP positions linked from frame to
+%                        frame (nearest position, max 'SleapLinkPx' per 0.5 s,
+%                        default 30 px x BodyScale), classed with the same
+%                        rules -> confusion table SLEAP class vs. our class
+%                      - 'SleapSeeds' (default true): every SLEAP animal is
+%                        also followed with our patch method, i.e. the class
+%                        fractions you would get if no animal were missed
+%                    A summary is printed and saved (sleap_check.csv).
+%     'SleapOnly'    true: drift samples only where SLEAP data exist, saved
+%                    as sleap_check.mat (does not touch drift.mat). Use it
+%                    with a short 'Drift' step (e.g. 10 s) for the check.
+%     'SeedFromSleap'  n > 0: with 'Sleap' and no seeds.mat yet, take n
+%                    light + n dark frames in which SLEAP found all NAnimals
+%                    and save their SLEAP positions as seeds.mat, as if you
+%                    had clicked them (analysis circle, body contrast and the
+%                    dark motion scaling then come from them). Look at the
+%                    calibration table it prints; clicked seeds are never
+%                    overwritten.
 %     'Preview'      n > 0: show detections on n light and n dark frames,
 %                    then stop. Use this to check/tune K, MinArea, BodyK.
 %
@@ -216,9 +272,12 @@ function R = groupActivity(videos, varargin)
     p.addParameter('DupTol', 0);
     p.addParameter('BinSec', 60);
     p.addParameter('PhaseThreshold', []);
+    p.addParameter('SinglePhaseLevel', 95);
     p.addParameter('MaxFrames', Inf);
     p.addParameter('Preview', 0);
     p.addParameter('ExcludeDark', 0.45);
+    p.addParameter('ExcludeMaxFrac', 0.15);
+    p.addParameter('FrameRate', []);
     p.addParameter('NAnimals', 10);
     p.addParameter('Seed', 0);
     p.addParameter('MatchRadius', 15);
@@ -227,6 +286,9 @@ function R = groupActivity(videos, varargin)
     p.addParameter('MoveNeedsBody', true);
     p.addParameter('MoveDarkFrac', 0.5);
     p.addParameter('LocalContrast', true);
+    p.addParameter('LocalNoise', true);
+    p.addParameter('MaxFalse', 1);
+    p.addParameter('NoiseClip', [0.5 4]);
     p.addParameter('ROIMargin', 10);
     p.addParameter('ExcludeMinArea', 800);
     p.addParameter('ExcludeGrow', 12);
@@ -250,14 +312,29 @@ function R = groupActivity(videos, varargin)
     p.addParameter('CalibrateMotion', true);
     p.addParameter('Plot', true);
     p.addParameter('BodyScale', 1);
+    p.addParameter('Sleap', []);
+    p.addParameter('SleapOnly', false);
+    p.addParameter('SleapSeeds', true);
+    p.addParameter('SeedFromSleap', 0);
+    p.addParameter('SleapLinkPx', 30);
+    p.addParameter('VideoStartTimes', {});
+    p.addParameter('Prep', '');
+    p.addParameter('PrepFrames', 0);
     p.parse(varargin{:});
     opt = p.Results;
     opt = applyBodyScale(opt, p.UsingDefaults);
+    if any(strcmp(p.UsingDefaults, 'SleapLinkPx')), opt.SleapLinkPx = round(opt.SleapLinkPx * opt.BodyScale); end
     opt.userContrast = ~any(strcmp(p.UsingDefaults, 'BodyMinContrast'));   % set by you: not overridden
     userROI = ~isempty(opt.ROI);
 
     vids = listVideos(videos);
-    if ~exist(opt.OutFolder, 'dir'), mkdir(opt.OutFolder); end
+    opt.vids = vids;
+    opt.OutFolder = strtrim(char(opt.OutFolder));   % 'out ' (trailing space) breaks file paths on Windows
+    if ~exist(opt.OutFolder, 'dir')
+        [ok, msg] = mkdir(opt.OutFolder);
+        if ~ok, error('groupActivity:outfolder', 'Could not create %s: %s', opt.OutFolder, msg); end
+        fprintf('Created results folder %s\n', opt.OutFolder);
+    end
     fprintf('%d video(s)\n', numel(vids));
 
     % ---- ROI ---------------------------------------------------------------
@@ -283,8 +360,19 @@ function R = groupActivity(videos, varargin)
     for k = 1:numel(vids)
         v = VideoReader(vids{k});
         nF(k) = numFrames(v); fps(k) = v.FrameRate;
+        if ~isempty(opt.FrameRate), fps(k) = opt.FrameRate; end
+    end
+    if ~isempty(opt.FrameRate)
+        fprintf('Frame rate set to %g frames/s (file header: %g) -> %.1f h of video\n', opt.FrameRate, ...
+                v.FrameRate, sum(nF ./ fps) / 3600);
+    else
+        fprintf('%.1f h of video at %g frames/s (from the file)\n', sum(nF ./ fps) / 3600, fps(1));
     end
     tOff = [0; cumsum(nF(1:end - 1) ./ fps(1:end - 1))];
+    if ~isempty(opt.VideoStartTimes)
+        [tOff, opt.StartTime] = videoStarts(vids, nF, fps, tOff, opt.VideoStartTimes, opt.StartTime);
+    end
+    opt.tOff = tOff;
     % sample frames spread over the whole recording: light/dark threshold
     % and the static background (dish rim, scratches) of each phase
     nS = 120;
@@ -299,26 +387,56 @@ function R = groupActivity(videos, varargin)
     end
     if isempty(opt.PhaseThreshold)
         opt.PhaseThreshold = twoCluster(b);
-        fprintf('Light/dark threshold (ROI median brightness): %.1f  (dark ~%.0f, light ~%.0f)\n', ...
-                opt.PhaseThreshold, median(b(b < opt.PhaseThreshold)), ...
-                median(b(b >= opt.PhaseThreshold)));
+        lo = median(b(b < opt.PhaseThreshold)); hi = median(b(b >= opt.PhaseThreshold));
+        if isempty(lo) || isempty(hi) || hi < 1.25 * lo
+            % no real light/dark difference: the session is all light or all dark
+            if median(b) >= opt.SinglePhaseLevel     % well away from the frames seen, so that
+                opt.PhaseThreshold = min(b) / 1.5; what = 'LIGHT';   % slightly darker frames stay light
+            else
+                opt.PhaseThreshold = max(b) * 1.5; what = 'DARK';
+            end
+            fprintf(['Brightness %.0f-%.0f: no light/dark change in this session, all frames treated as %s.\n', ...
+                     '  (If that is wrong, give ''PhaseThreshold'' explicitly.)\n'], min(b), max(b), what);
+        else
+            fprintf('Light/dark threshold (ROI median brightness): %.1f  (dark ~%.0f, light ~%.0f)\n', ...
+                    opt.PhaseThreshold, lo, hi);
+        end
+    end
+
+    % ---- SLEAP positions (optional) ------------------------------------------
+    opt.sleapData = {};
+    if ~isempty(opt.Sleap)
+        SL = opt.Sleap;
+        if iscell(SL), SL = sleapPositions(SL{1}, SL{2}, vids); end
+        opt.sleapData = matchSleapToVideos(SL, vids);
+        opt.Sleap = true;
     end
 
     % ---- click mode / analysis circle from clicks ----------------------------
     seedFile = fullfile(opt.OutFolder, 'seeds.mat');
+    if opt.SeedFromSleap > 0 && opt.Seed == 0
+        if exist(seedFile, 'file')
+            fprintf('seeds.mat exists: SeedFromSleap not used (delete it to seed from SLEAP).\n');
+        elseif isempty(opt.sleapData) || ~any(cellfun(@(s) ~isempty(s) && s.has, opt.sleapData))
+            fprintf('SeedFromSleap: no SLEAP data, nothing done.\n');
+        else
+            seedsFromSleap(vids, nF, mask, opt, seedFile);
+        end
+    end
     if opt.Seed > 0
         seedFrames(vids, cum, gIdx, b, mask, opt, seedFile, nF, fps);
         R = [];
         return
     end
     if ~userROI && opt.ROIFromClicks && exist(seedFile, 'file')
-        opt.ROI = roiFromClicks(seedFile, roughROI, opt.ROIMargin);
+        opt.ROI = roiFromClicks(seedFile, roughROI, opt.ROIMargin, vids);
         rr = hypot(xx - opt.ROI(1), yy - opt.ROI(2)) / opt.ROI(3);
         mask = rr <= 1;
         for j = 1:numel(samp), b(j) = median(samp{j}(mask)); end
     end
 
     opt.static = cell(1, 2);                       % {dark, light}
+    opt.noiseW = {1, 1};                           % local noise relative to the dish median
     for ph = [0 1]
         sel = find((b >= opt.PhaseThreshold) == ph);
         if numel(sel) >= 8
@@ -328,8 +446,26 @@ function R = groupActivity(videos, varargin)
                 st(:, :, j) = single(localContrast(gauss(g, opt.Sigma), g, opt));
             end
             opt.static{ph + 1} = double(median(st, 3));
+            if opt.LocalNoise
+                % how much the contrast map varies at each place over the sampled
+                % frames (robust: animals passing through hardly count), smoothed
+                nz = 1.4826 * double(median(abs(st - single(opt.static{ph + 1})), 3));
+                nz = gauss(nz, 3 * opt.BodyBg);
+                w = nz / max(median(nz(mask)), eps);
+                opt.noiseW{ph + 1} = min(max(w, opt.NoiseClip(1)), opt.NoiseClip(2));
+            end
         else
             opt.static{ph + 1} = zeros(size(first));
+        end
+    end
+    if opt.LocalNoise
+        names = {'dark', 'light'};
+        for ph = [0 1]
+            w = opt.noiseW{ph + 1};
+            if numel(w) > 1
+                fprintf('Local noise (%s): noisiest 10%% of the dish %.1fx, quietest 10%% %.1fx the median\n', ...
+                        names{ph + 1}, prctile_(w(mask), 90), prctile_(w(mask), 10));
+            end
         end
     end
     % exclude large fixed dark objects (speaker, cable): very dark in the
@@ -348,9 +484,43 @@ function R = groupActivity(videos, varargin)
     end
     if any(excl(:))
         excl = imdilate(excl, strel('disk', opt.ExcludeGrow, 0));
-        fprintf('Excluded large fixed dark object(s) (speaker/cable): %.1f%% of ROI\n', ...
-                100 * sum(excl(:) & mask(:)) / sum(mask(:)));
-        mask = mask & ~excl;
+        frac = sum(excl(:) & mask(:)) / sum(mask(:));
+        if frac > opt.ExcludeMaxFrac
+            % far larger than a speaker or cable: uneven lighting, not an object
+            fprintf(['Automatic exclusion of dark objects NOT used: it would remove %.0f%% of the dish\n', ...
+                     '  (more than %.0f%%), which means uneven lighting rather than a speaker/cable.\n', ...
+                     '  Draw areas by hand if there is an object (prepSessions, step ''exclude'').\n'], ...
+                    100 * frac, 100 * opt.ExcludeMaxFrac);
+            excl(:) = false;
+        else
+            fprintf('Excluded large fixed dark object(s) (speaker/cable): %.1f%% of ROI\n', 100 * frac);
+            mask = mask & ~excl;
+        end
+    end
+    if strcmpi(opt.Prep, 'dots')                     % for prepSessions: detections in the sampled frames
+        hot = zeros(0, 5);                           % x y phase frame strength
+        fr = gIdx; nD = numel(samp);
+        if opt.PrepFrames > 0, fr = unique(round(linspace(1, cum(end), opt.PrepFrames))); nD = numel(fr); end
+        bD = zeros(1, nD);
+        for j = 1:nD
+            if opt.PrepFrames > 0
+                k = find(cum < fr(j), 1, 'last');
+                f = double(toGray(readOne(vids{k}, fr(j) - cum(k)))); bD(j) = median(f(mask));
+            else
+                f = samp{j}; bD(j) = b(j);
+            end
+            ph = double(bD(j) >= opt.PhaseThreshold);
+            g = f / max(bD(j), 1);
+            [hp, sh] = bodyMap(gauss(g, opt.Sigma), g, mask, opt, ph);
+            [P, ~, stg] = detectBodies(hp, sh, mask, phaseContrast(opt, ph), opt);
+            hot = [hot; P, repmat([ph j], size(P, 1), 1), stg]; %#ok<AGROW>
+        end
+        gIdx = fr; b = bD;
+        R = struct('dots', hot, 'nFrames', [sum(b < opt.PhaseThreshold), sum(b >= opt.PhaseThreshold)], ...
+                   'autoExcluded', excl, 'roi', opt.ROI, 'imageSize', size(first), 'median', {mdPh}, ...
+                   'phaseThreshold', opt.PhaseThreshold, 'brightness', b, ...
+                   'frameTimes', (gIdx - 1) ./ fps(1), 'frames', gIdx);
+        return
     end
     % extra areas drawn by the user (e.g. false detections along an edge)
     extra = false(size(first));
@@ -390,6 +560,10 @@ function R = groupActivity(videos, varargin)
     if exist(seedFile, 'file')
         [opt, calib] = calibrateFromSeeds(seedFile, mask, opt);
     end
+    if strcmpi(opt.Prep, 'calibrate')                % for prepSessions: calibration only
+        R = struct('calibration', calib, 'contrast', opt.BodyMinContrast, 'roi', opt.ROI);
+        return
+    end
 
     checkFile = fullfile(opt.OutFolder, 'motion_check.mat');
     if opt.CheckMotion > 0
@@ -406,6 +580,11 @@ function R = groupActivity(videos, varargin)
         end
     end
 
+    if opt.Preview > 0                                   % before any analysis: only show, then stop
+        previewDetections(vids, nF, mask, rr, opt);
+        R = [];
+        return
+    end
     if opt.ClassExamples > 0
         R = classExamples(vids, nF, fps, mask, rr, opt);
         return
@@ -416,12 +595,6 @@ function R = groupActivity(videos, varargin)
     end
     if opt.Events
         R = eventAnalysis(vids, nF, fps, mask, rr, opt);
-        return
-    end
-
-    if opt.Preview > 0
-        previewDetections(vids, nF, mask, rr, opt);
-        R = [];
         return
     end
 
@@ -478,6 +651,7 @@ end
 function c = processVideo(file, vidNo, tOff, mask, rr, opt)
     v = VideoReader(file);
     fps = v.FrameRate;
+    if ~isempty(opt.FrameRate), fps = opt.FrameRate; end
     [~, nm] = fileparts(file);
     F = zeros(0, 6); M = zeros(0, 4);
     B = emptyBodies();
@@ -485,7 +659,12 @@ function c = processVideo(file, vidNo, tOff, mask, rr, opt)
     i = 0; nNew = 0; nextBody = -Inf; t0 = tic;
     nTot = min(numFrames(v), opt.MaxFrames);
     while hasFrame(v) && i < opt.MaxFrames
-        raw = readFrame(v); i = i + 1;
+        try
+            raw = readFrame(v); i = i + 1;
+        catch                                          % damaged end of the file
+            fprintf('  note: %s could only be read up to frame %d\n', shortName(file), i);
+            break
+        end
         if size(raw, 3) == 3, raw = raw(:, :, 1); end
         if ~isempty(prevRaw) && isDuplicate(raw, prevRaw, opt.DupTol)
             continue
@@ -594,11 +773,12 @@ end
 function [hp, s] = bodyMap(gs, g, mask, opt, phase)
 % Dark spots vs. local background, minus fixed structures (rim, scratches).
     hp = localContrast(gs, g, opt) - opt.static{phase + 1};
+    if isfield(opt, 'noiseW'), hp = hp ./ opt.noiseW{phase + 1}; end   % noisy places need a clearer animal
     s = max(1.4826 * median(abs(hp(mask))), 1e-4);
 end
 
 
-function [P, nRaw] = detectBodies(hp, s, mask, contrast, opt)
+function [P, nRaw, strength] = detectBodies(hp, s, mask, contrast, opt)
 % Body centroids. Pieces of one animal (eyes, gut, body) closer than
 % BodyMerge px are merged. If more than NAnimals spots are found, only the
 % NAnimals darkest are kept (the extra ones are faint false detections).
@@ -608,12 +788,13 @@ function [P, nRaw] = detectBodies(hp, s, mask, contrast, opt)
     st = regionprops(lab, 'Centroid', 'Area', 'PixelIdxList');
     st = st([st.Area] >= opt.BodyMinArea);
     nRaw = numel(st);
-    if isempty(st), P = zeros(0, 2); return; end
+    if isempty(st), P = zeros(0, 2); strength = zeros(0, 1); return; end
     strength = arrayfun(@(r) -min(hp(r.PixelIdxList)), st);
     if ~isempty(opt.NAnimals) && nRaw > opt.NAnimals
         [~, o] = sort(strength, 'descend');
-        st = st(o(1:opt.NAnimals));
+        st = st(o(1:opt.NAnimals)); strength = strength(o(1:opt.NAnimals));
     end
+    strength = strength(:);
     P = reshape([st.Centroid], 2, [])';
 end
 
@@ -728,7 +909,7 @@ function previewDetections(vids, nF, mask, rr, opt)
     for k = 1:numel(vids)
         v = VideoReader(vids{k});
         for i = unique(round(linspace(2, nF(k) - 10, 60)))
-            [a, b2] = realPair(v, i, opt.DupTol, max(1, round(opt.MoveLag * v.FrameRate)));
+            [a, b2] = realPair(v, i, opt.DupTol, max(1, round(opt.MoveLag * ternary(isempty(opt.FrameRate), v.FrameRate, opt.FrameRate))));
             if isempty(a), continue; end
             med = median(double(a(mask)));
             ph = double(med >= opt.PhaseThreshold);
@@ -769,10 +950,14 @@ end
 function [a, b] = realPair(v, i, tol, lagFrames)
 % Frame i and the frame MoveLag later (or the next one that is not a
 % duplicate of frame i).
-    a = toGray(read(v, i)); b = [];
-    for j = i + lagFrames:min(i + lagFrames + 15, numFrames(v))
-        c = toGray(read(v, j));
-        if ~isDuplicate(c, a, tol), b = c; return; end
+    b = [];
+    try
+        a = toGray(read(v, i));
+        for j = i + lagFrames:min(i + lagFrames + 15, numFrames(v))
+            c = toGray(read(v, j));
+            if ~isDuplicate(c, a, tol), b = c; return; end
+        end
+    catch                                              % damaged frame: skip this pair
     end
     a = [];
 end
@@ -780,6 +965,13 @@ end
 
 % =========================================================================
 function vids = listVideos(videos)
+    if isstring(videos) && isscalar(videos), videos = char(videos); end
+    if ischar(videos) && (any(videos == '*') || any(videos == ';'))   % pattern / list (aviDir.m)
+        L = aviDir(videos);
+        vids = fullfile({L.folder}, {L.name});
+        if isempty(vids), error('groupActivity:none', 'No videos match %s.', videos); end
+        return
+    end
     if ischar(videos) && exist(videos, 'dir')
         L = dir(fullfile(videos, '*.avi'));
         names = {L.name};
@@ -795,12 +987,24 @@ end
 
 
 function f = readOne(file, i)
-    v = VideoReader(file);
-    f = read(v, i);
+    try
+        f = readFrameSafe(file, i);                    % nearest readable frame if i is damaged
+    catch err
+        if strcmp(err.identifier, 'MATLAB:UndefinedFunction')
+            f = read(VideoReader(file), i);
+        else
+            rethrow(err);
+        end
+    end
 end
 
 
 function n = numFrames(v)
+    try
+        n = videoFrames(fullfile(v.Path, v.Name));     % frames really readable (videoFrames.m)
+        return
+    catch
+    end
     try, n = v.NumFrames; catch, n = v.NumberOfFrames; end
 end
 
@@ -941,13 +1145,16 @@ function [pts, status, isFalse] = clickFrame(Fs, offs, mask, roi, ttl, isDark, d
 %   left click      add animal            right click   remove nearest
 %   Backspace       undo last             Up / Down     brighter / darker
 %   C               contrast enhancement on/off
+%   L               even out uneven lighting on/off (divides by a smooth
+%                   version of the frame; on by default, remembered)
 %   Left / Right    step through the frames -3 ... +3 s (clicking only on
 %                   the main frame, 0 s; Home returns to it)
 %   P               play the -3 ... +3 s sequence as a loop (P again stops)
 %   Space           jump between the main frame and +2 s
 %   M               mark moving animals red (darker now than 2 s before or
 %                   after, i.e. an animal that is here only now)
-%   scroll wheel    zoom at cursor        + / -  zoom   R  reset view
+%   scroll wheel    zoom at cursor        + / -  zoom   R  whole frame
+%   (the view starts zoomed on the analysis circle)
 %   Enter           done (save)           Esc   skip this frame
 %   Q / close window   stop the click session (frames done so far are kept)
     % check mode (dets given): detections are shown as red crosses; click a
@@ -958,6 +1165,8 @@ function [pts, status, isFalse] = clickFrame(Fs, offs, mask, roi, ttl, isDark, d
     [~, cLag] = min(abs(offs + lagSec));          % the comparison frame (-lagSec)
     isFalse = false(size(dets, 1), 1);
     pts = zeros(0, 2); status = 'skip';
+    useFlat = flatPref(); flatCache = cell(1, numel(Fs));
+    sigFlat = max(15, roi(3) / 12);                % scale of the lighting, not of animals
     gam = 1; useEnh = isDark; overlay = false; playing = false; tmr = [];
     c0 = find(offs == 0, 1); ci = c0;
     A = Fs{c0};
@@ -979,6 +1188,12 @@ function [pts, status, isFalse] = clickFrame(Fs, offs, mask, roi, ttl, isDark, d
     hImg = image(ax, render());
     axis(ax, 'image'); axis(ax, 'off'); hold(ax, 'on');
     limAll = [get(ax, 'XLim'); get(ax, 'YLim')];
+    if numel(roi) == 3 && all(isfinite(roi))         % start zoomed on the dish (R = whole frame)
+        zx = roi(1) + [-1 1] * 1.15 * roi(3); zy = roi(2) + [-1 1] * 1.15 * roi(3);
+        zx = [max(zx(1), limAll(1, 1)), min(zx(2), limAll(1, 2))];
+        zy = [max(zy(1), limAll(2, 1)), min(zy(2), limAll(2, 2))];
+        if diff(zx) > 0 && diff(zy) > 0, set(ax, 'XLim', zx, 'YLim', zy); end
+    end
     th = linspace(0, 2 * pi, 200);
     % overlays must not catch clicks ('PickableParts' none)
     plot(ax, roi(1) + roi(3) * cos(th), roi(2) + roi(3) * sin(th), 'y--', 'PickableParts', 'none');
@@ -999,6 +1214,12 @@ function [pts, status, isFalse] = clickFrame(Fs, offs, mask, roi, ttl, isDark, d
     function rgb = render()
         X = Fs{ci};
         g = X / max(median(X(mask)), 1);
+        if useFlat                                 % divide out the uneven lighting
+            if isempty(flatCache{ci})
+                flatCache{ci} = g ./ max(gauss(g, sigFlat), 0.02);
+            end
+            g = flatCache{ci};
+        end
         lo = prctile_(g(mask), 0.5); hi = prctile_(g(mask), 99.5);
         d = min(max((g - lo) / max(hi - lo, eps), 0), 1);
         if useEnh, d = adapthisteq(d); end
@@ -1038,7 +1259,7 @@ function [pts, status, isFalse] = clickFrame(Fs, offs, mask, roi, ttl, isDark, d
         end
         title(ax, {head, help1, ...
             ['click = add, right-click = remove, Backspace = undo  |  Up/Down = brightness, ', ...
-             'C = contrast  |  Left/Right = step -3...+3 s, P = play loop, Space = +2 s, B = -1 s  |  ', ...
+             'C = contrast, L = even out lighting (' ternary(useFlat, 'on', 'off') ')  |  Left/Right = step -3...+3 s, P = play loop, Space = +2 s, B = -1 s  |  ', ...
              'M = moving animals  |  wheel = zoom, R = reset  |  Enter = done, Esc = skip, Q = stop']}, ...
              'Interpreter', 'none', 'FontSize', 10);
         drawnow;
@@ -1075,6 +1296,7 @@ function [pts, status, isFalse] = clickFrame(Fs, offs, mask, roi, ttl, isDark, d
             case 'uparrow',    gam = gam * 0.8;
             case 'downarrow',  gam = gam / 0.8;
             case 'c',          useEnh = ~useEnh;
+            case 'l',          useFlat = ~useFlat; flatPref(useFlat);
             case 'rightarrow', stopPlay(); ci = min(ci + 1, numel(Fs));
             case 'leftarrow',  stopPlay(); ci = max(ci - 1, 1);
             case 'home',       stopPlay(); ci = c0;
@@ -1135,10 +1357,19 @@ function [pts, status, isFalse] = clickFrame(Fs, offs, mask, roi, ttl, isDark, d
 end
 
 
-function roi = roiFromClicks(seedFile, rough, margin)
+function v = flatPref(set)
+% 'even out lighting' setting of the click window, kept between frames
+    persistent P
+    if isempty(P), P = true; end
+    if nargin, P = set; end
+    v = P;
+end
+
+
+function roi = roiFromClicks(seedFile, rough, margin, vids)
 % Analysis circle: centre of the drawn circle, radius = farthest clicked
 % animal + margin. Prints the largest distances so a stray click is visible.
-    tmp = load(seedFile); S = keepExisting(tmp.S, 'seed');
+    tmp = load(seedFile); S = keepExisting(tmp.S, 'seed', vids);
     P = vertcat(S.points);
     if size(P, 1) < 10
         roi = rough; return
@@ -1148,11 +1379,25 @@ function roi = roiFromClicks(seedFile, rough, margin)
     fprintf(['Analysis circle from %d clicked animals: radius %.0f px (drawn circle %.0f px). ', ...
              'Largest click distances: %s\n'], size(P, 1), roi(3), rough(3), ...
             mat2str(round(d(1:min(5, end))')));
-    if numel(d) >= 2 && d(1) - d(2) > 15
+    % warn only if the outlying click is also at / beyond the drawn rim (where reflections are)
+    if numel(d) >= 2 && d(1) - d(2) > max(15, 0.08 * rough(3)) && d(1) > 0.95 * rough(3)
         fprintf(['  NOTE: the farthest click lies %.0f px beyond the next one; if it was a ', ...
                  'mis-click (e.g. on a reflection),\n        re-run ''Seed'' for that frame or ', ...
                  'pass ''ROI'' explicitly.\n'], d(1) - d(2));
     end
+end
+
+
+function c = pickThreshold(TP, FP, FN, n, f1, maxFalse) %#ok<INUSL>
+% Threshold index: with maxFalse empty, the best match (F1); otherwise the
+% most sensitive threshold with at most maxFalse false detections per
+% frame (so every session has about the same share of false detections).
+    if isempty(maxFalse)
+        [~, c] = max(f1); return
+    end
+    fpr = sum(FP, 1) / max(n, 1);
+    c = find(fpr <= maxFalse, 1, 'first');
+    if isempty(c), [~, c] = min(fpr); end
 end
 
 
@@ -1162,14 +1407,27 @@ function [opt, cal] = calibrateFromSeeds(seedFile, mask, opt)
 % is scored with a setting chosen on the OTHER frames), so it is not
 % inflated by tuning on the same frames.
     tmp = load(seedFile); S = tmp.S;
-    S = keepExisting(S, 'seed');
+    S = keepExisting(S, 'seed', opt.vids);
     cands = 0.05:0.025:0.6;
     names = {'dark', 'light'};
     animalC = [NaN NaN];                           % typical animal contrast [dark light]
     cal = struct('phase', {}, 'nFrames', {}, 'contrast', {}, 'animalContrast', {}, ...
                  'clicksOutside', {}, 'hitRate', {}, ...
                  'falsePerFrame', {}, 'posError', {}, 'clicked', {}, 'found', {});
-    fprintf('Calibration from %d seed frames (match radius %d px):\n', numel(S), opt.MatchRadius);
+    if isempty(opt.MaxFalse), rule = 'best overall match';
+    else, rule = sprintf('most sensitive threshold with <= %g false detection(s)/frame', opt.MaxFalse); end
+    fprintf('Calibration from %d seed frames (match radius %d px; %s):\n', numel(S), opt.MatchRadius, rule);
+    % phase of every seed frame from its brightness now (labels saved while
+    % seeding can be wrong, e.g. when the light/dark threshold was different)
+    nRel = 0;
+    for q = 1:numel(S)
+        f = double(toGray(readOne(S(q).video, S(q).frame)));
+        phq = double(median(f(mask)) >= opt.PhaseThreshold);
+        if phq ~= S(q).phase, S(q).phase = phq; nRel = nRel + 1; end
+    end
+    if nRel > 0
+        fprintf('  (%d seed frame(s) relabelled light/dark from their brightness)\n', nRel);
+    end
     for ph = [0 1]
         Sp = S([S.phase] == ph);
         if isempty(Sp), continue; end
@@ -1194,12 +1452,13 @@ function [opt, cal] = calibrateFromSeeds(seedFile, mask, opt)
         end
         f1 = @(rows) 2 * sum(TP(rows, :), 1) ./ max(2 * sum(TP(rows, :), 1) + ...
                      sum(FP(rows, :), 1) + sum(FN(rows, :), 1), 1);
-        [~, best] = max(f1(1:n));
+        pick = @(rows) pickThreshold(TP(rows, :), FP(rows, :), FN(rows, :), numel(rows), f1(rows), opt.MaxFalse);
+        best = pick(1:n);
         % cross-validated accuracy
         tp = 0; fp = 0; fn = 0; er = [];
         for j = 1:n
             others = setdiff(1:n, j);
-            if isempty(others), cj = best; else, [~, cj] = max(f1(others)); end
+            if isempty(others), cj = best; else, cj = pick(others); end
             tp = tp + TP(j, cj); fp = fp + FP(j, cj); fn = fn + FN(j, cj);
             if TP(j, cj) > 0, er(end + 1) = ER(j, cj); end %#ok<AGROW>
         end
@@ -1293,9 +1552,10 @@ function key = settingsKey(opt)
 % Settings that change the per-video results (cache is redone if they change).
     key = [opt.ROI(:)', opt.K, opt.MinContrast(:)', opt.MinArea(:)', opt.Merge, opt.Sigma, ...
            opt.BodyEvery, opt.BodyK, opt.BodyMinArea, opt.BodyBg, opt.BodyMerge, ...
-           opt.BodyMinContrast(:)', opt.DupTol, opt.PhaseThreshold, opt.ExcludeDark, ...
+           opt.BodyMinContrast(:)', opt.DupTol, opt.PhaseThreshold, opt.ExcludeDark, opt.ExcludeMaxFrac, ...
            opt.ExcludeMinArea, opt.ExcludeGrow, numel(opt.NAnimals), opt.NAnimals(:)', opt.MaxFrames, ...
-           opt.MoveNeedsBody, opt.MoveDarkFrac, opt.LocalContrast, opt.extraSig, opt.MoveLag];
+           opt.MoveNeedsBody, opt.MoveDarkFrac, opt.LocalContrast, opt.extraSig, opt.MoveLag, ...
+           opt.LocalNoise, opt.NoiseClip(:)', opt.MaxFalse];
 end
 
 
@@ -1555,38 +1815,96 @@ function D = driftAnalysis(vids, nF, fps, mask, rr, opt)
     [opt, swimCal] = swimSetup(mask, opt);
     fprintf('Drift analysis: one sample every %g s (swimming: > %g px in 1 s dark, > %g px light)\n', ...
             opt.Drift, opt.SwimPx(1), opt.SwimPx(2));
+    useSleap = ~isempty(opt.sleapData);
+    if opt.SleapOnly && ~useSleap
+        error('groupActivity:sleaponly', 'SleapOnly needs SLEAP data (option ''Sleap'').');
+    end
     stat = rr > 1.05 & rr < 1.6;          % static region for jar / camera movement
     S = emptySample();
-    tOff = [0; cumsum(nF(1:end - 1) ./ fps(1:end - 1))];
+    tOff = opt.tOff;
     t0 = tic;
     for k = 1:numel(vids)
-        idx = 1:round(opt.Drift * fps(k)):nF(k) - round(3 * fps(k));
+        sv = [];
+        if useSleap, sv = opt.sleapData{k}; end
+        last = nF(k) - round(3 * fps(k));
+        if opt.SleapOnly
+            if isempty(sv) || ~sv.has, continue; end
+            idx = max(1, sv.first):round(opt.Drift * fps(k)):min(last, sv.last - round(3 * fps(k)));
+        else
+            idx = 1:round(opt.Drift * fps(k)):last;
+        end
         for i = idx
-            e = driftSample(vids{k}, i, fps(k), tOff(k) + (i - 1) / fps(k), mask, opt, stat);
+            e = driftSample(vids{k}, i, fps(k), tOff(k) + (i - 1) / fps(k), mask, opt, stat, k, sv);
             if ~isempty(e), S(end + 1) = e; end %#ok<AGROW>
         end
         fprintf('  [%d/%d] %s: %d samples so far (%.0f s)\n', k, numel(vids), shortName(vids{k}), ...
                 numel(S), toc(t0));
     end
     D.samples = S;
-    D.options = opt;
+    D.options = rmfield(opt, 'sleapData');
+    D.videos = vids;
     D.swimCalibration = swimCal;
     D.roi = opt.ROI;
     D.summary = driftSummary(S, opt);
+    if useSleap
+        D.sleapCheck = sleapSummary(S, opt, fullfile(opt.OutFolder, 'sleap_check.csv'));
+    end
+    if opt.SleapOnly
+        save(fullfile(opt.OutFolder, 'sleap_check.mat'), 'D');
+        fprintf('Saved %s\n', fullfile(opt.OutFolder, 'sleap_check.mat'));
+        return
+    end
     save(fullfile(opt.OutFolder, 'drift.mat'), 'D');
     writeDriftCsv(S, fullfile(opt.OutFolder, 'drift_samples.csv'));
     if opt.Plot, plotDrift(D, opt); end
 end
 
 
-function S = emptySample()
-    S = struct('t', {}, 'phase', {}, 'camShift', {}, 'n', {}, 'nStill', {}, 'nDrift', {}, ...
-               'nSwim', {}, 'nInPlace', {}, 'nLost', {}, 'polar', {}, 'polarNull', {}, 'rotation', {}, ...
-               'vectors', {});
+function [tOff, t0] = videoStarts(vids, nF, fps, tOff, V, t0)
+% Times of the videos from their recorded start times. V: {names, datenums}
+% (names = video file names with or without folder/extension) or a datenum
+% vector in video order. Gaps (camera off) and overlaps are reported.
+    if iscell(V)
+        names = cellfun(@(x) lower(shortName(char(x))), V{1}, 'UniformOutput', false);
+        st = nan(numel(vids), 1);
+        for k = 1:numel(vids)
+            j = find(strcmp(names, lower(shortName(vids{k}))), 1);
+            if ~isempty(j), st(k) = V{2}(j); end
+        end
+    else
+        st = V(:);
+    end
+    if numel(st) ~= numel(vids) || any(isnan(st))
+        miss = find(isnan(st));
+        error('groupActivity:videostart', 'No start time for %d video(s), e.g. %s.', numel(miss), ...
+              shortName(vids{miss(1)}));
+    end
+    if isempty(t0), t0 = st(1); end
+    new = (st - t0) * 86400;
+    dur = nF ./ fps;
+    fprintf('Video start times given: first video starts %s\n', datestr(st(1), 'yyyy-mm-dd HH:MM:SS'));
+    for k = 2:numel(vids)
+        gap = new(k) - (new(k - 1) + dur(k - 1));
+        if abs(gap) > 5
+            fprintf('  %s starts %.0f s %s the end of the previous video\n', shortName(vids{k}), abs(gap), ...
+                    ternary(gap > 0, 'after', 'BEFORE'));
+        end
+    end
+    fprintf('  last video starts %.1f min %s than from the frame counts alone\n', ...
+            abs(new(end) - tOff(end)) / 60, ternary(new(end) >= tOff(end), 'later', 'earlier'));
+    tOff = new;
 end
 
 
-function e = driftSample(video, i, fpsk, tAbs, mask, opt, stat)
+
+function S = emptySample()
+    S = struct('t', {}, 'phase', {}, 'camShift', {}, 'n', {}, 'nStill', {}, 'nDrift', {}, ...
+               'nSwim', {}, 'nInPlace', {}, 'nLost', {}, 'polar', {}, 'polarNull', {}, 'rotation', {}, ...
+               'vectors', {}, 'video', {}, 'frame', {}, 'nDetected', {}, 'nRaw', {}, 'sleap', {});
+end
+
+
+function e = driftSample(video, i, fpsk, tAbs, mask, opt, stat, vidNo, sv)
 % One drift sample at frame i: every detected animal is followed over 3 s in
 % six 0.5-s steps (every real frame at 2 fps) and classed:
 %   swimming  > SwimPx in the first 1 s (and really going somewhere: at
@@ -1596,6 +1914,10 @@ function e = driftSample(video, i, fpsk, tAbs, mask, opt, stat)
 %   still     none of these, net displacement in 3 s < StillPx
 %   drifting  the rest: slow, steady displacement
 % Empty if a light switch falls inside the 3 s.
+% With SLEAP data (sv) covering the 3 s, the sample also gets e.sleap (see
+% sleapCheck).
+    if nargin < 8, vidNo = NaN; end
+    if nargin < 9, sv = []; end
     e = [];
     hs = max(1, round(fpsk / 2));                   % frames per 0.5-s step
     nStep = 6;
@@ -1615,9 +1937,47 @@ function e = driftSample(video, i, fpsk, tAbs, mask, opt, stat)
         else, Hm{j} = bodyMap(sm{j}, g, mask, opt, ph); end
     end
     cam = imageShift(gradMag(sm{1}) .* stat, gradMag(sm{end}) .* stat);   % jar / camera shift over 3 s
-    P = detectBodies(Hm{1}, shA, mask, phaseContrast(opt, ph), opt);
+    [P, nRaw] = detectBodies(Hm{1}, shA, mask, phaseContrast(opt, ph), opt);
     md = 0.5 * phaseContrast(opt, ph);
-    V = nan(size(P, 1), 5);                         % d1x d1y d3x d3y path3
+    V = followPoints(P, Hm, md, cam, opt);
+    ok = all(isfinite(V(:, 1:2)), 2);
+    nLost = sum(~ok);
+    Vall = V; V = V(ok, :); Pq = P(ok, :);
+    v = [Pq, V(:, 1:4), zeros(size(V, 1), 1), V(:, 5)];       % x y d1 d3 class path3
+    [cls, m3] = classifyMoves(v, opt.SwimPx(ph + 1), opt.StillPx, opt.InPlacePx(min(end, ph + 1)));
+    v(:, 7) = cls;
+    swim = cls == 2; drift = cls == 1; still = cls == 0; inPlace = cls == 3;
+    e = emptySample();
+    e(1).t = tAbs; e.phase = ph; e.camShift = hypot(cam(1), cam(2));
+    e.n = size(v, 1); e.nStill = sum(still); e.nDrift = sum(drift); e.nSwim = sum(swim);
+    e.nInPlace = sum(inPlace);
+    e.nLost = nLost;
+    e.nDetected = size(P, 1);
+    e.nRaw = nRaw;                                   % before keeping only the NAnimals darkest
+    e.video = vidNo; e.frame = i;
+    e.polar = NaN; e.polarNull = NaN; e.rotation = NaN;
+    dv = drift & isfinite(V(:, 3));                  % coordination among drifting animals
+    if sum(dv) >= 3
+        u = V(dv, 3:4) ./ m3(dv);
+        e.polar = hypot(mean(u(:, 1)), mean(u(:, 2)));
+        e.polarNull = polarNull(sum(dv));
+        rx = Pq(dv, 1) - opt.ROI(1); ry = Pq(dv, 2) - opt.ROI(2); rn = hypot(rx, ry);
+        e.rotation = mean(sum(u .* [-ry ./ rn, rx ./ rn], 2));
+    end
+    e.vectors = v;
+    e.sleap = [];
+    if ~isempty(sv) && sv.has && i >= sv.first && i + nStep * hs <= sv.last
+        allCls = nan(size(P, 1), 1); allCls(ok) = cls;
+        e.sleap = sleapCheck(sv, i, hs, nStep, P, allCls, Hm, md, cam, mask, opt, ph);
+    end
+end
+
+
+function V = followPoints(P, Hm, md, cam, opt)
+% Follow every point of P through the maps Hm (0.5-s steps); rows:
+% [d1x d1y d3x d3y path3], NaN where the animal was lost.
+    nStep = numel(Hm) - 1;
+    V = nan(size(P, 1), 5);
     for q = 1:size(P, 1)
         pos = P(q, :); st = nan(nStep, 2);
         for j = 1:nStep
@@ -1629,28 +1989,227 @@ function e = driftSample(video, i, fpsk, tAbs, mask, opt, stat)
         V(q, 3:4) = sum(st, 1);                                % NaN if lost within 3 s
         V(q, 5) = sum(hypot(st(:, 1), st(:, 2)));              % path length
     end
-    ok = all(isfinite(V(:, 1:2)), 2);
-    nLost = sum(~ok);
-    V = V(ok, :); Pq = P(ok, :);
-    v = [Pq, V(:, 1:4), zeros(size(V, 1), 1), V(:, 5)];       % x y d1 d3 class path3
-    [cls, m3] = classifyMoves(v, opt.SwimPx(ph + 1), opt.StillPx, opt.InPlacePx(min(end, ph + 1)));
-    v(:, 7) = cls;
-    swim = cls == 2; drift = cls == 1; still = cls == 0; inPlace = cls == 3;
-    e = emptySample();
-    e(1).t = tAbs; e.phase = ph; e.camShift = hypot(cam(1), cam(2));
-    e.n = size(v, 1); e.nStill = sum(still); e.nDrift = sum(drift); e.nSwim = sum(swim);
-    e.nInPlace = sum(inPlace);
-    e.nLost = nLost;
-    e.polar = NaN; e.polarNull = NaN; e.rotation = NaN;
-    dv = drift & isfinite(V(:, 3));                  % coordination among drifting animals
-    if sum(dv) >= 3
-        u = V(dv, 3:4) ./ m3(dv);
-        e.polar = hypot(mean(u(:, 1)), mean(u(:, 2)));
-        e.polarNull = polarNull(sum(dv));
-        rx = Pq(dv, 1) - opt.ROI(1); ry = Pq(dv, 2) - opt.ROI(2); rn = hypot(rx, ry);
-        e.rotation = mean(sum(u .* [-ry ./ rn, rx ./ rn], 2));
+end
+
+
+% =========================================================================
+% SLEAP comparison
+% =========================================================================
+function SD = matchSleapToVideos(SL, vids)
+% One SLEAP entry (or []) per analysed video, matched by file name.
+    SD = cell(1, numel(vids));
+    names = cellfun(@(v) lower(shortName(v)), {SL.video}, 'UniformOutput', false);
+    for k = 1:numel(vids)
+        j = find(strcmp(names, lower(shortName(vids{k}))), 1);
+        if ~isempty(j), SD{k} = SL(j); end
     end
-    e.vectors = v;
+    n = sum(cellfun(@(s) ~isempty(s) && s.has, SD));
+    fprintf('SLEAP data for %d of %d videos.\n', n, numel(vids));
+end
+
+
+function P = sleapAt(sv, f)
+% SLEAP positions at original frame f (from the last kept frame <= f).
+    j = find(sv.kept <= f, 1, 'last');
+    if isempty(j), P = zeros(0, 2); return; end
+    P = [sv.x(j, :)', sv.y(j, :)'];
+    P = P(all(isfinite(P), 2), :);
+end
+
+
+function c = sleapCheck(sv, i, hs, nStep, P, ourCls, Hm, md, cam, mask, opt, ph)
+% Compare one drift sample with SLEAP.
+%   P, ourCls   our detections at the sample frame and their class (NaN =
+%               lost while following)
+    S0 = sleapAt(sv, i);
+    [H, W] = size(mask);
+    inA = false(size(S0, 1), 1);
+    for q = 1:size(S0, 1)
+        x = round(S0(q, 1)); y = round(S0(q, 2));
+        inA(q) = x >= 1 && y >= 1 && x <= W && y <= H && mask(y, x);
+    end
+    c.nSleap = size(S0, 1);                         % all SLEAP animals in the frame
+    c.nSleapIn = sum(inA);                          % ... inside the analysis area
+    S0 = S0(inA, :);
+    % detection: our detections vs. SLEAP animals
+    [pi_, si_, dist] = greedyMatch(P, S0, opt.MatchRadius);
+    c.nOurs = size(P, 1);
+    c.nMatched = numel(pi_);
+    c.posErr = mean(dist);
+    c.detected = false(size(S0, 1), 1); c.detected(si_) = true;
+    % SLEAP movement: link positions through the 0.5-s steps
+    st = nan(size(S0, 1), nStep, 2);
+    cur = S0; alive = true(size(S0, 1), 1);
+    for j = 1:nStep
+        Nx = sleapAt(sv, i + j * hs);
+        [a, b] = greedyMatch(cur(alive, :), Nx, opt.SleapLinkPx);
+        ia = find(alive);
+        nxt = nan(size(cur));
+        nxt(ia(a), :) = Nx(b, :);
+        st(:, j, :) = reshape(nxt - cur - repmat(cam / nStep, size(cur, 1), 1), [], 1, 2);
+        alive = alive & all(isfinite(nxt), 2);
+        cur = nxt;
+    end
+    d1 = squeeze(sum(st(:, 1:2, :), 2)); d3 = squeeze(sum(st, 2));
+    stp = hypot(st(:, :, 1), st(:, :, 2));
+    pth = sum(stp, 2);
+    d1 = reshape(d1, [], 2); d3 = reshape(d3, [], 2);
+    v = [S0, d1, d3, zeros(size(S0, 1), 1), pth];
+    sc = nan(size(S0, 1), 1);
+    okS = all(isfinite(d1), 2);
+    if any(okS)
+        sc(okS) = classifyMoves(v(okS, :), opt.SwimPx(ph + 1), opt.StillPx, opt.InPlacePx(min(end, ph + 1)));
+    end
+    c.sleapCls = sc;                                 % per SLEAP animal; NaN = could not be linked
+    % our class for the SLEAP animals we detected (NaN: not detected / lost)
+    oc = nan(size(S0, 1), 1);
+    oc(si_) = ourCls(pi_);
+    c.ourCls = oc;
+    % every SLEAP animal followed with our patch method
+    c.seedCls = nan(size(S0, 1), 1);
+    if opt.SleapSeeds && ~isempty(S0)
+        Vs = followPoints(S0, Hm, md, cam, opt);
+        okF = all(isfinite(Vs(:, 1:2)), 2);
+        if any(okF)
+            vs = [S0(okF, :), Vs(okF, 1:4), zeros(sum(okF), 1), Vs(okF, 5)];
+            c.seedCls(okF) = classifyMoves(vs, opt.SwimPx(ph + 1), opt.StillPx, opt.InPlacePx(min(end, ph + 1)));
+        end
+    end
+end
+
+
+function [ia, ib, dist] = greedyMatch(A, B, radius)
+% One-to-one matching, closest pairs first, within radius.
+    ia = []; ib = []; dist = [];
+    if isempty(A) || isempty(B), return; end
+    D = sqrt(bsxfun(@minus, A(:, 1), B(:, 1)') .^ 2 + bsxfun(@minus, A(:, 2), B(:, 2)') .^ 2);
+    D(~isfinite(D)) = Inf;
+    while true
+        [m, idx] = min(D(:));
+        if ~isfinite(m) || m > radius, break; end
+        [i, j] = ind2sub(size(D), idx);
+        ia(end + 1, 1) = i; ib(end + 1, 1) = j; dist(end + 1, 1) = m; %#ok<AGROW>
+        D(i, :) = Inf; D(:, j) = Inf;
+    end
+end
+
+
+function M = sleapSummary(S, opt, csvFile)
+% Detection and class agreement with SLEAP, per phase.
+    names = {'dark', 'light'};
+    cn = {'still', 'in place', 'drifting', 'swimming'}; code = [0 3 1 2];
+    has = arrayfun(@(e) ~isempty(e.sleap), S);
+    M = struct();
+    fprintf('\nCOMPARISON WITH SLEAP (%d samples with SLEAP data)\n', sum(has));
+    if ~any(has), return; end
+    for ph = [0 1]
+        s = S(has & [S.phase] == ph);
+        if isempty(s), continue; end
+        c = [s.sleap];
+        nS = [c.nSleap]; nIn = [c.nSleapIn]; nO = [c.nOurs]; nM = [c.nMatched];
+        sc = vertcat(c.sleapCls); oc = vertcat(c.ourCls); fc = vertcat(c.seedCls);
+        det = vertcat(c.detected);
+        r.samples = numel(s);
+        r.sleapPerFrame = mean(nS); r.sleapInAreaPerFrame = mean(nIn);
+        r.oursPerFrame = mean(nO);
+        r.recall = sum(nM) / max(sum(nIn), 1);
+        r.falsePerFrame = mean(nO - nM);
+        r.posErr = mean([c.posErr], 'omitnan');
+        r.lostOfDetected = mean(isnan(oc(det)));
+        fprintf('\n  %s: %d samples\n', upper(names{ph + 1}), r.samples);
+        fprintf('    SLEAP animals per frame %.1f (%.1f inside the analysis area); ours %.1f\n', ...
+                r.sleapPerFrame, r.sleapInAreaPerFrame, r.oursPerFrame);
+        fprintf('    detected %.0f%% of SLEAP animals, %.2f detections/frame without a SLEAP animal, position difference %.1f px\n', ...
+                100 * r.recall, r.falsePerFrame, r.posErr);
+        fprintf('    of the detected ones, %.0f%% could not be followed (lost)\n', 100 * r.lostOfDetected);
+        % class fractions in the same samples
+        frac = @(x) arrayfun(@(k) sum(x == k) / max(sum(isfinite(x)), 1), code);
+        ours = vertcat(s.vectors); ours = ours(:, 7);
+        r.classesOurs = frac(ours); r.classesSeeded = frac(fc); r.classesSleap = frac(sc);
+        fprintf('    %-34s %8s %8s %8s %8s %8s\n', 'class fractions (same samples)', 'still', 'inPlace', 'drift', 'swim', 'animals');
+        fprintf('    %-34s %7.0f%% %7.0f%% %7.0f%% %7.0f%% %8d\n', 'ours (as in the analysis)', 100 * r.classesOurs, numel(ours));
+        fprintf('    %-34s %7.0f%% %7.0f%% %7.0f%% %7.0f%% %8d\n', 'every SLEAP animal, our following', 100 * r.classesSeeded, sum(isfinite(fc)));
+        fprintf('    %-34s %7.0f%% %7.0f%% %7.0f%% %7.0f%% %8d\n', 'SLEAP positions linked', 100 * r.classesSleap, sum(isfinite(sc)));
+        fprintf('      (SLEAP animals not linkable over 1 s: %.0f%%; keypoint jitter adds to SLEAP paths)\n', ...
+                100 * mean(isnan(sc)));
+        % which SLEAP classes do we miss?
+        rc = nan(1, 4);
+        for k = 1:4
+            m = sc == code(k);
+            if any(m), rc(k) = mean(det(m) & isfinite(oc(m))); end
+        end
+        r.detectedAndFollowedBySleapClass = rc;
+        fprintf('    detected AND followed, by SLEAP class: still %.0f%%, in place %.0f%%, drift %.0f%%, swim %.0f%%\n', 100 * rc);
+        % confusion: SLEAP class (rows) x our class (columns)
+        C = zeros(4);
+        for a = 1:4
+            for b = 1:4
+                C(a, b) = sum(sc == code(a) & oc == code(b));
+            end
+        end
+        r.confusion = C;
+        fprintf('    SLEAP class (rows) vs. our class (columns), animals detected and followed by both:\n');
+        fprintf('    %-10s', ''); fprintf('%10s', cn{:}); fprintf('%12s\n', 'agree');
+        for a = 1:4
+            fprintf('    %-10s', cn{a}); fprintf('%10d', C(a, :));
+            fprintf('%11.0f%%\n', 100 * C(a, a) / max(sum(C(a, :)), 1));
+        end
+        r.agreement = trace(C) / max(sum(C(:)), 1);
+        fprintf('    overall agreement %.0f%%\n', 100 * r.agreement);
+        M.(names{ph + 1}) = r;
+    end
+    % per-sample table
+    fid = fopen(csvFile, 'w');
+    fprintf(fid, 't_h,phase,video,frame,sleapAnimals,sleapInArea,ours,matched,stillSleap,stillSeeded,stillOurs\n');
+    for e = S(has)
+        c = e.sleap;
+        fprintf(fid, '%.4f,%d,%d,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f\n', e.t / 3600, e.phase, e.video, e.frame, ...
+                c.nSleap, c.nSleapIn, c.nOurs, c.nMatched, mean(c.sleapCls(isfinite(c.sleapCls)) == 0), ...
+                mean(c.seedCls(isfinite(c.seedCls)) == 0), e.nStill / max(e.n, 1));
+    end
+    fclose(fid);
+    fprintf('\n  Per sample: %s\n', csvFile);
+end
+
+
+function seedsFromSleap(vids, nF, mask, opt, seedFile)
+% seeds.mat from SLEAP frames in which all NAnimals were found.
+    nA = opt.NAnimals;
+    cand = zeros(0, 3);                                  % video, frame, count
+    for k = 1:numel(vids)
+        sv = opt.sleapData{k};
+        if isempty(sv) || ~sv.has, continue; end
+        n = sum(isfinite(sv.x), 2);
+        if isempty(nA), want = mode(n); else, want = nA; end
+        j = find(n == want);
+        j = j(sv.kept(j) <= nF(k));
+        cand = [cand; repmat(k, numel(j), 1), sv.kept(j), n(j)]; %#ok<AGROW>
+    end
+    if isempty(cand)
+        fprintf('SeedFromSleap: no SLEAP frame with all %d animals; nothing done.\n', nA);
+        return
+    end
+    % brightness of a spread-out subset -> phase
+    sub = cand(unique(round(linspace(1, size(cand, 1), min(size(cand, 1), 40 * opt.SeedFromSleap)))), :);
+    ph = zeros(size(sub, 1), 1);
+    for q = 1:size(sub, 1)
+        f = double(toGray(readOne(vids{sub(q, 1)}, sub(q, 2))));
+        ph(q) = median(f(mask)) >= opt.PhaseThreshold;
+    end
+    S = struct('video', {}, 'frame', {}, 'phase', {}, 'points', {});
+    for p_ = [1 0]
+        rows = find(ph == p_);
+        if isempty(rows), fprintf('SeedFromSleap: no %s frame with all animals.\n', ternary(p_, 'light', 'dark')); continue; end
+        pick = rows(unique(round(linspace(1, numel(rows), min(opt.SeedFromSleap, numel(rows))))));
+        for q = pick(:)'
+            k = sub(q, 1); f = sub(q, 2);
+            S(end + 1).video = vids{k}; %#ok<AGROW>
+            S(end).frame = f; S(end).phase = p_; S(end).points = sleapAt(opt.sleapData{k}, f);
+        end
+    end
+    save(seedFile, 'S');
+    fprintf('SeedFromSleap: %d light + %d dark frames with all animals saved to %s\n', ...
+            sum([S.phase] == 1), sum([S.phase] == 0), seedFile);
 end
 
 
@@ -1661,7 +2220,7 @@ function out = classExamples(vids, nF, fps, mask, rr, opt)
     n = opt.ClassExamples;
     cnames = {'still', 'drifting', 'swimming', 'inPlace'};
     pnames = {'dark', 'light'};
-    tOff = [0; cumsum(nF(1:end - 1) ./ fps(1:end - 1))];
+    tOff = opt.tOff;
     setSeedGA(opt.EventSeed);
     X = struct('video', {}, 'frame', {}, 'fps', {}, 't', {}, 'phase', {}, 'cls', {}, 'v', {});
     have = zeros(2, 4);
@@ -1802,7 +2361,7 @@ function out = eventAnalysis(vids, nF, fps, mask, rr, opt)
         error('groupActivity:start', 'StartTime (clock time of the first frame) is needed with Events.');
     end
     stat = rr > 1.05 & rr < 1.6;
-    tOff = [0; cumsum(nF(1:end - 1) ./ fps(1:end - 1))];
+    tOff = opt.tOff;
     tEnd = tOff(end) + nF(end) / fps(end);
     logs = opt.PlaybackLog; if ischar(logs), logs = {logs}; end
     tS = [];
@@ -2107,8 +2666,11 @@ function plotDrift(D, opt)
 end
 
 
-function S = keepExisting(S, what)
-% Drop entries whose video file no longer exists (e.g. removed clips).
+function S = keepExisting(S, what, vids)
+% Drop entries whose video file no longer exists (e.g. removed clips), and,
+% with vids, entries from videos of ANOTHER session: the body maps are
+% made relative to this session's background, so frames from another
+% session give a wrong calibration (and crash if the image size differs).
     if isempty(S), return; end
     ok = cellfun(@(v) exist(v, 'file') == 2, {S.video});
     if any(~ok)
@@ -2116,6 +2678,29 @@ function S = keepExisting(S, what)
                 S(find(~ok, 1)).video);
     end
     S = S(ok);
+    if nargin >= 3 && ~isempty(S)
+        mine = lower(cellfun(@shortName, vids, 'UniformOutput', false));
+        here = ismember(lower(cellfun(@shortName, {S.video}, 'UniformOutput', false)), mine);
+        if ~any(here)
+            fprintf(['  NOTE: all %d %s frames are from another session (e.g. %s) and are not used.\n', ...
+                     '        Click seeds for THIS session: groupActivity(videos, ''OutFolder'', ..., ''Seed'', 5)\n'], ...
+                    numel(S), what, shortName(S(1).video));
+        elseif any(~here)
+            fprintf('  (%d %s frame(s) from another session not used)\n', sum(~here), what);
+        end
+        S = S(here);
+        % frames beyond the end of a (cropped) video
+        if ~isempty(S) && isfield(S, 'frame')
+            [uv, ~, iv] = unique({S.video});
+            len = zeros(1, numel(uv));
+            for q = 1:numel(uv), len(q) = numFrames(VideoReader(uv{q})); end
+            okF = [S.frame] <= len(iv(:)');
+            if any(~okF)
+                fprintf('  (%d %s frame(s) skipped: beyond the end of the video, e.g. cropped)\n', sum(~okF), what);
+            end
+            S = S(okF);
+        end
+    end
 end
 
 

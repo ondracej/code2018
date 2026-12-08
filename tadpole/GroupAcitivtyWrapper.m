@@ -111,7 +111,7 @@ scoreEvents(V2, 'PlaybackLog', log2, 'StartTime', datenum(2019,8,4,12,35,42), ..
     'ROI', [339 292 232], 'Loop', false, 'Phase', 'both', 'SwimRadius', 30, 'Degrade', 30, 'DegradeContrast', 0.3, 'OutFolder', fullfile(out2,'scoring_both_new_radius'), 'Review', true)
 
 %  20190804_12-35 - Night Playbacks
-out4 = 'analysis_3T_0803_11-35_darkTest_radius'; 
+out4 = 'analysis_3T_0803_11-35_darkTest_radius_TEST'; 
 V4  = 'G:\Tadpoles\3Tadpoles_perturbation\3Tadpoles_20190803_11-35\Videos';
 log4 = 'G:\Tadpoles\3Tadpoles_perturbation\3Tadpoles_20190803_11-35\Playbacks.txt';
 scoreEvents(V4, 'PlaybackLog', log4, 'StartTime', datenum(2019,8,3,11,35,14), ...

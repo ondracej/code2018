@@ -22,6 +22,21 @@ function P = nightProfile(files, startTimes, varargin)
 %   same animals appear in many samples, so treat p-values as approximate;
 %   the per-night columns show whether the pattern repeats.
 %
+%   Each night is one row: a recording that covers two nights gives two
+%   rows (the light phase after lights-on belongs to the night before).
+%
+%   Detection check per hour: 'det/smp' = animals detected per sample and
+%   'lost' = detected animals that could not be followed. If these change
+%   across the night, the class fractions can change for that reason alone,
+%   so look at them before reading a trend. A last line gives the still
+%   fractions with every lost animal counted as moving (lower bound).
+%
+%   Hours are counted from the light switches seen in the images of each
+%   recording (printed, with the difference to the schedule); where a
+%   recording does not contain the switch, the scheduled time is used.
+%   'det/smp' counts all detections before keeping the NAnimals darkest, so
+%   a value above the group size means false detections.
+%
 %   The phase of each sample comes from the image (dark / light), so the
 %   lights-off/on times only place the samples on the axis. Samples whose
 %   image phase disagrees with the schedule (e.g. a few minutes around a
@@ -31,9 +46,14 @@ function P = nightProfile(files, startTimes, varargin)
 %     'LightsOff'   clock time, 'hh:mm:ss' or hours (default '20:38:54')
 %     'LightsOn'    clock time, 'hh:mm:ss' or hours (default '09:14:00')
 %     'BinH'        bin width in hours (default 1)
-%     'Names'       labels for the nights (default: folder names)
+%     'Names'       labels for the files (default: folder names); the date
+%                   of lights-off is added per night
 %     'OutFolder'   default 'nightProfile_results'
 %     'Plot'        default true
+%     'MaxSwitchMin' a switch seen more than this many minutes from the
+%                   schedule is ignored (default 120): a brief darkening during
+%                   handling or a lamp change is not a lights-off; samples whose
+%                   image phase then disagrees with the schedule are left out
 
     p = inputParser;
     p.addParameter('LightsOff', '20:38:54');
@@ -42,20 +62,26 @@ function P = nightProfile(files, startTimes, varargin)
     p.addParameter('Names', {});
     p.addParameter('OutFolder', 'nightProfile_results');
     p.addParameter('Plot', true);
+    p.addParameter('MaxSwitchMin', 120);
     p.parse(varargin{:});
     opt = p.Results;
     if ischar(files), files = {files}; end
     if nargin < 2 || isempty(startTimes), startTimes = nan(1, numel(files)); end
+    opt.OutFolder = strtrim(char(opt.OutFolder));
     if ~exist(opt.OutFolder, 'dir'), mkdir(opt.OutFolder); end
     offH = clockH(opt.LightsOff); onH = clockH(opt.LightsOn);
     darkLen = mod(onH - offH, 24);
     edges = 0:opt.BinH:24; nb = numel(edges) - 1; mid = edges(1:end - 1) + opt.BinH / 2;
-    nN = numel(files);
+    nFiles = numel(files);
     cls = {'still', 'in place', 'drifting', 'swimming'}; code = [0 3 1 2];
-    K = zeros(nN, nb, 4); N = zeros(nN, nb); nMismatch = zeros(1, nN);
-    names = opt.Names;
-    if isempty(names), names = cellfun(@folderName, files, 'UniformOutput', false); end
-    for f = 1:nN
+    fileNames = opt.Names;
+    if isempty(fileNames), fileNames = cellfun(@folderName, files, 'UniformOutput', false); end
+    % one row per night (a recording that spans two nights gives two rows;
+    % the light phase after a night belongs to that night's row)
+    rows = zeros(0, 2);                       % file, day number of lights-off
+    K = zeros(0, nb, 4); N = zeros(0, nb); L = zeros(0, nb); DT = zeros(0, nb); NS = zeros(0, nb);
+    nMismatch = zeros(1, nFiles);
+    for f = 1:nFiles
         tmp = load(files{f});
         if ~isfield(tmp, 'D'), error('nightProfile:input', '%s holds no drift results (D).', files{f}); end
         D = tmp.D;
@@ -67,17 +93,71 @@ function P = nightProfile(files, startTimes, varargin)
                 error('nightProfile:start', 'No start time for %s: give it in startTimes.', files{f});
             end
         end
-        for s = 1:numel(D.samples)
-            e = D.samples(s);
-            if isempty(e.vectors), continue; end
-            h = mod(mod((t0 + e.t / 86400) * 24, 24) - offH, 24);   % hours after lights-off
-            schedDark = h < darkLen;
-            if schedDark ~= (e.phase == 0), nMismatch(f) = nMismatch(f) + 1; continue; end
-            b = min(nb, floor(h / opt.BinH) + 1);
-            c = e.vectors(:, 7);
-            for k = 1:4, K(f, b, k) = K(f, b, k) + sum(c == code(k)); end
-            N(f, b) = N(f, b) + numel(c);
+        % light switches seen in the images (consecutive samples < 10 min apart)
+        smp = D.samples(arrayfun(@(e) ~(isempty(e.vectors) && e.n == 0 && e.nLost == 0), D.samples));
+        tcs = t0 + [smp.t] / 86400; phs = [smp.phase];
+        [tcs, o] = sort(tcs); phs = phs(o); smp = smp(o);
+        sw = find(diff(phs) ~= 0 & diff(tcs) < 10 / 1440);
+        offObs = (tcs(sw(phs(sw) == 1)) + tcs(sw(phs(sw) == 1) + 1)) / 2;   % light -> dark
+        onObs = (tcs(sw(phs(sw) == 0)) + tcs(sw(phs(sw) == 0) + 1)) / 2;    % dark -> light
+        keepOff = true(size(offObs)); keepOn = true(size(onObs));
+        for q = 1:numel(offObs)
+            sch = round(offObs(q) - offH / 24) + offH / 24; dm = (offObs(q) - sch) * 1440;
+            note = ''; if abs(dm) > opt.MaxSwitchMin, keepOff(q) = false; note = '  -> ignored (not a scheduled switch)'; end
+            fprintf('  %s: lights off seen at %s (schedule %s, %+.0f min)%s\n', fileNames{f}, ...
+                    datestr(offObs(q), 'dd mmm HH:MM'), datestr(sch, 'HH:MM'), dm, note);
         end
+        for q = 1:numel(onObs)
+            sch = round(onObs(q) - onH / 24) + onH / 24; dm = (onObs(q) - sch) * 1440;
+            note = ''; if abs(dm) > opt.MaxSwitchMin, keepOn(q) = false; note = '  -> ignored (not a scheduled switch)'; end
+            fprintf('  %s: lights on  seen at %s (schedule %s, %+.0f min)%s\n', fileNames{f}, ...
+                    datestr(onObs(q), 'dd mmm HH:MM'), datestr(sch, 'HH:MM'), dm, note);
+        end
+        offObs = offObs(keepOff); onObs = onObs(keepOn);
+        for s = 1:numel(smp)
+            e = smp(s); tc = tcs(s);
+            if e.phase == 0
+                % hours after lights-off: the switch seen in this recording, else the schedule
+                a = offObs(offObs <= tc & offObs > tc - 14 / 24);
+                if isempty(a), a = floor(tc - offH / 24) + offH / 24; else, a = a(end); end
+                h = (tc - a) * 24;
+                if h >= darkLen + 1, nMismatch(f) = nMismatch(f) + 1; continue; end   % dark far beyond the schedule
+                h = min(h, darkLen - 1e-6);
+                day = floor(a);
+            else
+                a = onObs(onObs <= tc & onObs > tc - 14 / 24);
+                if isempty(a)
+                    a = floor(tc - onH / 24) + onH / 24;
+                    if (tc - a) * 24 >= 24 - darkLen, nMismatch(f) = nMismatch(f) + 1; continue; end  % light inside the scheduled night
+                else
+                    a = a(end);
+                end
+                h = darkLen + (tc - a) * 24;
+                if h >= 24, nMismatch(f) = nMismatch(f) + 1; continue; end
+                day = floor(a - darkLen / 24);                    % date of the lights-off before
+            end
+            r = find(rows(:, 1) == f & rows(:, 2) == day, 1);
+            if isempty(r)
+                rows(end + 1, :) = [f, day]; r = size(rows, 1); %#ok<AGROW>
+                K(r, :, :) = 0; N(r, :) = 0; L(r, :) = 0; DT(r, :) = 0; NS(r, :) = 0;
+            end
+            b = min(nb, floor(h / opt.BinH) + 1);
+            if ~isempty(e.vectors)
+                c = e.vectors(:, 7);
+                for k = 1:4, K(r, b, k) = K(r, b, k) + sum(c == code(k)); end
+            end
+            N(r, b) = N(r, b) + e.n;
+            L(r, b) = L(r, b) + e.nLost;
+            if isfield(e, 'nRaw') && ~isempty(e.nRaw), DT(r, b) = DT(r, b) + e.nRaw;
+            elseif isfield(e, 'nDetected') && ~isempty(e.nDetected), DT(r, b) = DT(r, b) + e.nDetected;
+            else, DT(r, b) = DT(r, b) + e.n + e.nLost; end
+            NS(r, b) = NS(r, b) + 1;
+        end
+    end
+    nN = size(rows, 1);
+    names = cell(1, nN);
+    for r = 1:nN
+        names{r} = sprintf('%s, night of %s', fileNames{rows(r, 1)}, datestr(rows(r, 2), 'dd mmm yyyy'));
     end
 
     % ---- fractions per night and pooled ------------------------------------
@@ -93,15 +173,19 @@ function P = nightProfile(files, startTimes, varargin)
     dark = mid < darkLen;
     fprintf('\nLights off %s, on %s (dark %.1f h). %d night(s).\n', hms(offH), hms(onH), darkLen, nN);
     if any(nMismatch)
-        fprintf('Left out (image phase differs from the schedule, around the switches): %s samples\n', mat2str(nMismatch));
+        fprintf('Left out (image phase does not fit the schedule even after the switches seen): %s samples\n', mat2str(nMismatch));
     end
-    fprintf('\n   %-9s %-6s %8s %8s %8s %8s %8s %7s', 'hours', 'phase', 'still', 'inPlace', 'drift', 'swim', 'animals', 'nights');
+    detPer = sum(DT, 1) ./ max(sum(NS, 1), 1);                  % detected animals per sample
+    lostFr = sum(L, 1) ./ max(sum(N + L, 1), 1);                % of detected, not followed
+    fprintf('\n   %-9s %-6s %8s %8s %8s %8s %8s %7s %8s %6s', 'hours', 'phase', 'still', 'inPlace', 'drift', ...
+            'swim', 'animals', 'nights', 'det/smp', 'lost');
     fprintf('   still per night\n');
     for b = 1:nb
         if nNights(b) == 0, continue; end
         fprintf('   %4.1f-%-4.1f %-6s %7.0f%% %7.0f%% %7.0f%% %7.0f%% %8d %7d   ', edges(b), edges(b + 1), ...
                 ternary(dark(b), 'dark', 'light'), 100 * mu(b, 1), 100 * mu(b, 2), 100 * mu(b, 3), ...
                 100 * mu(b, 4), sum(N(:, b)), nNights(b));
+        fprintf('%8.1f %5.0f%%   ', detPer(b), 100 * lostFr(b));
         fprintf('%5.0f', 100 * F(:, b, 1)); fprintf('\n');
     end
     % trend of the still fraction across the dark phase (pooled counts)
@@ -124,10 +208,18 @@ function P = nightProfile(files, startTimes, varargin)
             100 * share(K, N, first3), 100 * share(K, N, last3), 100 * share(K, N, light));
 
     P.edges = edges; P.mid = mid; P.dark = dark; P.classes = cls;
+    P.detectedPerSample = detPer; P.lostFraction = lostFr; P.lost = L; P.detected = DT; P.nSamples = NS;
+    P.nights = rows;
     P.counts = K; P.n = N; P.perNight = F; P.mean = mu; P.sem = se; P.names = names;
     P.lightsOff = offH; P.lightsOn = onH; P.darkHours = darkLen;
     save(fullfile(opt.OutFolder, 'nightProfile.mat'), 'P');
     writeCsv(P, fullfile(opt.OutFolder, 'nightProfile.csv'));
+    fprintf(['\n   det/smp = animals detected per sample (should stay near the group size all night: if it\n', ...
+             '   falls, fewer animals are seen and the fractions may shift); lost = detected but not followed\n', ...
+             '   (mostly fast swimmers): a rise in "lost" lowers the swimming fraction.\n']);
+    fprintf(['   If every lost animal had been moving: still first 3 h %.0f%%, last 3 h %.0f%%, ', ...
+             'light %.0f%%\n'], 100 * share(K, N + L, first3), 100 * share(K, N + L, last3), ...
+            100 * share(K, N + L, light));
     fprintf('\nSaved to %s\n', opt.OutFolder);
     if opt.Plot, plotProfile(P); end
 end

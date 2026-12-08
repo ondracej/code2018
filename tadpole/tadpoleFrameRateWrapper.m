@@ -24,7 +24,37 @@ ListOfDirs = {'G:\Tadpoles\10Tadpoles_Grp4-Perturbation\10-Tadpoles_20190729_12-
 'G:\Tadpoles\10Tadpoles_Grp4-Perturbation\10-Tadpoles_20190802_09-00\Raw'};
 
 
+%% Deduplicating problematic files
+
+D = dedupAvi('G:\Tadpoles\10Tadpoles_Grp2\RecoveredVideos\20190705_12-22_10tadpoles-grp2\Videos', ...
+             'G:\Tadpoles\10Tadpoles_Grp2\RecoveredVideos\20190705_12-22_10tadpoles-grp2\Videos_2fps', ...
+             'Start', '2019-07-05 12:28:14', 'Expected', 172424)
+
+L = load('G:\Tadpoles\10Tadpoles_Grp2\RecoveredVideos\20190705_12-22_10tadpoles-grp2\Videos_2fps\dedup_log.mat');
+v = []; fr = []; d = [];
+for k = 1:numel(L.diffs)
+    dk = L.diffs{k}; ok = isfinite(dk) & dk > 0.5;
+    v = [v, k * ones(1, sum(ok))]; fr = [fr, find(ok)]; d = [d, dk(ok)];
+end
+fprintf('new images: median difference %.2f, 99th percentile %.2f\n', median(d), prctile(d, 99));
+[~, o] = sort(d, 'descend');
+for j = o(1:25), fprintf('video %d  frame %6d  difference %6.2f\n', v(j), fr(j), d(j)); end
+
+
+d2 = 'G:\Tadpoles\10Tadpoles_Grp2\RecoveredVideos\20190705_12-22_10tadpoles-grp2\Videos_2fps';
+S = splitDedupVideos(d2, [1 71457; 7 14157], ...
+    {1, 1,     '2019-07-05 12:28:14.190';    % raw file 3504
+     1, 71457, '2019-07-05 22:06:23.100'});  % first frame after the join (from the end match)
+
+
 %%
+
+M = matchTiffToAvi('G:\Tadpoles\10Tadpoles_Grp2\RecoveredVideos\20190705_12-22_10tadpoles-grp2\RawTiff', ...
+                   'G:\Tadpoles\10Tadpoles_Grp2\RecoveredVideos\20190705_12-22_10tadpoles-grp2\Videos');
+
+
+r = realFrameRate('G:\Tadpoles\10Tadpoles_Grp2\RecoveredVideos\20190705_12-22_10tadpoles-grp2\RawTiff', 'Plot', false);
+
 r = realFrameRate({'F:\Tadpoles\6Tadpoles_Grp1\6Tadpoles_grp1_20190722_17-10\Raw',...
                    'F:\Tadpoles\6Tadpoles_Grp1\6tadpoles_grp1_20190724_17-44\Raw'}, 'Plot', false);
 for k = 1:numel(r)
